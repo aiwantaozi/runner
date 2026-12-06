@@ -21,7 +21,7 @@ INDEX_DIGEST = "sha256:" + "c" * 64
 ATTESTATION = "sha256:" + "d" * 64
 
 
-def _discover(*, tags, objects, configs=None, source=None):
+def _registry(*, tags, objects, configs=None, failures=()):
     commands = {
         **{
             ("ls", repository): "\n".join(values) for repository, values in tags.items()
@@ -41,8 +41,15 @@ def _discover(*, tags, objects, configs=None, source=None):
     }
 
     def crane(*command):
+        if command in failures:
+            raise subprocess.CalledProcessError(1, command)
         return commands[command]
 
+    return crane
+
+
+def _discover(*, source=None, **registry):
+    crane = _registry(**registry)
     return runpy.run_path(str(DISCOVERY))["discover"](crane, source=source)
 
 
@@ -93,58 +100,69 @@ def _catalog_row(source, version, arch, digest, repository=VLLM):
 
 def test_select_newest_verified_release_for_each_platform():
     select = runpy.run_path(str(DISCOVERY))["find_verified_routers"]
-    candidates = [
-        _candidate("0.1.17", "amd64", AMD64),
-        _candidate("0.1.17", "arm64", ARM64),
-        _candidate("0.1.18", "amd64", AMD64),
-        _candidate("0.1.19rc1", "arm64", ARM64),
-    ]
+    crane = _registry(
+        tags={VLLM: ["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19rc1"]},
+        objects=[
+            (VLLM, "v0.1.17", ARM64, _index(("linux", "arm64", ARM64))),
+            (VLLM, "v0.1.18", AMD64, _index(("linux", "amd64", AMD64))),
+        ],
+    )
     for arch, expected in (("amd64", "0.1.18"), ("arm64", "0.1.17")):
         assert select(
-            candidates,
+            crane,
             [],
             source="vllm-router",
             platform=f"linux/{arch}",
             verify=lambda candidate: {"version": candidate["release"]},
-        ) == [{"version": expected}]
+        )["verified"] == [{"version": expected}]
 
+    # All tags are already covered; only the registry tag list is needed.
     assert (
         select(
-            candidates,
+            _registry(tags={VLLM: ["v0.1.16", "v0.1.17", "v0.1.18"]}, objects=[]),
             [_catalog_row("vllm-router", "0.1.18", "amd64", AMD64)],
             source="vllm-router",
             platform="linux/amd64",
             verify=lambda _: pytest.fail("a published version should not be rechecked"),
-        )
+        )["verified"]
         == []
     )
 
 
 def test_vllm_waits_for_the_unsuffixed_release_tag():
     select = runpy.run_path(str(DISCOVERY))["find_verified_routers"]
-    release = _candidate("0.1.18", "amd64", AMD64)
-    alias = {**release, "image": f"{VLLM}:v0.1.18-x86_64"}
     existing = [_catalog_row("vllm-router", "0.1.17", "amd64", AMD64)]
     kwargs = {"source": "vllm-router", "platform": "linux/amd64"}
 
     def verify(candidate):
-        assert candidate == release
+        assert candidate["image"] == f"{VLLM}:v0.1.18"
         return {"image": candidate["image"]}
 
-    assert select([alias], existing, verify=verify, **kwargs) == []
+    alias_only = _registry(tags={VLLM: ["v0.1.18-x86_64"]}, objects=[])
+    assert select(alias_only, existing, verify=verify, **kwargs)["verified"] == []
     with pytest.raises(ValueError, match=r"No verified vllm-router 0\.1\.18"):
-        select([alias], existing, verify=verify, exact_version="0.1.18", **kwargs)
-    assert select([alias, release], existing, verify=verify, **kwargs) == [
+        select(alias_only, existing, verify=verify, exact_version="0.1.18", **kwargs)
+    canonical = _registry(
+        tags={VLLM: ["0.1.18", "v0.1.18-x86_64", "v0.1.18"]},
+        objects=[(VLLM, "v0.1.18", INDEX_DIGEST, _index(("linux", "amd64", AMD64)))],
+    )
+    assert select(canonical, existing, verify=verify, **kwargs)["verified"] == [
         {"image": f"{VLLM}:v0.1.18"},
     ]
 
 
 def test_rejected_platform_keeps_older_verified_release(capsys):
     select = runpy.run_path(str(DISCOVERY))["find_verified_routers"]
-    candidates = [
-        _candidate("0.1.18", "arm64", ARM64),
-        _candidate("0.1.17", "arm64", ARM64),
-    ]
+    crane = _registry(
+        tags={VLLM: ["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19"]},
+        objects=[
+            (VLLM, "v0.1.19", ATTESTATION, {"schemaVersion": 1}),
+            *[
+                (VLLM, tag, INDEX_DIGEST, _index(("linux", "arm64", ARM64)))
+                for tag in ("v0.1.17", "v0.1.18")
+            ],
+        ],
+    )
 
     def verify(candidate):
         if candidate["release"] == "0.1.18":
@@ -153,10 +171,12 @@ def test_rejected_platform_keeps_older_verified_release(capsys):
         return {"version": candidate["release"]}
 
     kwargs = {"source": "vllm-router", "platform": "linux/arm64", "verify": verify}
-    assert select(candidates, [], **kwargs) == [{"version": "0.1.17"}]
-    assert "missing --epd-config" in capsys.readouterr().err
+    assert select(crane, [], **kwargs)["verified"] == [{"version": "0.1.17"}]
+    errors = capsys.readouterr().err
+    assert f"{VLLM}:v0.1.19" in errors
+    assert "missing --epd-config" in errors
     with pytest.raises(ValueError, match=r"No verified vllm-router 0\.1\.18"):
-        select(candidates, [], exact_version="0.1.18", **kwargs)
+        select(crane, [], exact_version="0.1.18", **kwargs)
 
 
 def test_merge_preserves_other_catalog_rows_and_is_idempotent(tmp_path):
@@ -322,18 +342,17 @@ def test_later_architecture_is_recorded_for_the_same_router_release():
 
 
 def test_duplicate_aliases_keep_the_index_and_skip_attestations():
+    index = _index(
+        ("linux", "amd64", AMD64),
+        ("linux", "arm64", ARM64),
+        ("linux", "amd64", ATTESTATION),
+    )
+    index["manifests"][-1]["annotations"] = {
+        "vnd.docker.reference.type": "attestation-manifest",
+    }
     objects = [
         (SGLANG, "v0.1.0-arm64", ARM64, _single()),
-        (
-            SGLANG,
-            "v0.1.0",
-            INDEX_DIGEST,
-            _index(
-                ("linux", "amd64", AMD64),
-                ("linux", "arm64", ARM64),
-                ("unknown", "unknown", ATTESTATION),
-            ),
-        ),
+        (SGLANG, "v0.1.0", INDEX_DIGEST, index),
     ]
     tags = ["v0.1.0-arm64", "nightly", "v0.1.0", "v0.1.0"]
     configs = {(SGLANG, ARM64): {"os": "linux", "architecture": "arm64"}}
@@ -360,6 +379,54 @@ def test_duplicate_aliases_keep_the_index_and_skip_attestations():
         objects=objects,
         configs=configs,
     )
+
+
+def test_canonical_tag_takes_precedence_over_the_unprefixed_alias():
+    manifest = _index(("linux", "amd64", AMD64))
+    result = _discover(
+        tags={VLLM: ["0.1.18", "v0.1.18"]},
+        objects=[(VLLM, tag, INDEX_DIGEST, manifest) for tag in ("0.1.18", "v0.1.18")],
+        source="vllm-router",
+    )
+
+    assert [row["image"] for row in result["candidates"]] == [f"{VLLM}:v0.1.18"]
+
+
+def test_discovery_skips_broken_tags_and_reads_oci_manifest_without_media_type(
+    capsys,
+):
+    manifest = _index(("linux", "amd64", AMD64))
+    del manifest["mediaType"]
+    result = _discover(
+        tags={VLLM: ["v0.1.17", "v0.1.18"]},
+        objects=[
+            (VLLM, "v0.1.17", ARM64, {"schemaVersion": 2, "mediaType": "bad/type"}),
+            (VLLM, "v0.1.18", INDEX_DIGEST, manifest),
+        ],
+        source="vllm-router",
+    )
+
+    assert [row["image"] for row in result["candidates"]] == [f"{VLLM}:v0.1.18"]
+    assert f"{VLLM}:v0.1.17" in capsys.readouterr().err
+
+
+def test_oci_platform_manifest_does_not_require_media_type():
+    result = _discover(
+        tags={VLLM: ["v0.1.18"]},
+        objects=[
+            (VLLM, "v0.1.18", AMD64, {"schemaVersion": 2, "config": {}, "layers": []}),
+        ],
+        configs={(VLLM, AMD64): {"os": "linux", "architecture": "amd64"}},
+        source="vllm-router",
+    )
+    assert result["candidates"] == [
+        {
+            "image": f"{VLLM}:v0.1.18",
+            "release": "0.1.18",
+            "platform": "linux/amd64",
+            "manifest_digest": AMD64,
+        },
+    ]
 
 
 def test_motor_variants_keep_the_complete_tag_and_packaging_metadata():
@@ -411,10 +478,317 @@ def test_motor_variants_keep_the_complete_tag_and_packaging_metadata():
     ]
 
 
-def test_architecture_suffix_conflicting_with_image_platform_fails_discovery():
-    with pytest.raises(ValueError, match="architecture suffix"):
-        _discover(
-            tags={VLLM: ["v0.1.18-arm64"], SGLANG: [], MOTOR: []},
-            objects=[(VLLM, "v0.1.18-arm64", AMD64, _single())],
-            configs={(VLLM, AMD64): {"os": "linux", "architecture": "amd64"}},
+def test_architecture_suffix_conflicting_with_image_platform_is_skipped(capsys):
+    result = _discover(
+        tags={VLLM: ["v0.1.18-arm64"], SGLANG: [], MOTOR: []},
+        objects=[(VLLM, "v0.1.18-arm64", AMD64, _single())],
+        configs={(VLLM, AMD64): {"os": "linux", "architecture": "amd64"}},
+    )
+
+    assert result["candidates"] == []
+    assert "architecture suffix" in capsys.readouterr().err
+
+
+def test_oci_platform_variants_normalize_only_defaults_and_skip_non_defaults():
+    v3_digest = "sha256:" + "e" * 64
+    v7_digest = "sha256:" + "f" * 64
+    index = {
+        "schemaVersion": 2,
+        "mediaType": INDEX,
+        "manifests": [
+            {
+                "mediaType": IMAGE_MANIFEST,
+                "platform": {"os": "linux", "architecture": "amd64", "variant": "v1"},
+                "digest": AMD64,
+            },
+            {
+                "mediaType": IMAGE_MANIFEST,
+                "platform": {"os": "linux", "architecture": "amd64", "variant": "v3"},
+                "digest": v3_digest,
+            },
+            {
+                "mediaType": IMAGE_MANIFEST,
+                "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+                "digest": ARM64,
+            },
+            {
+                "mediaType": IMAGE_MANIFEST,
+                "platform": {"os": "linux", "architecture": "arm", "variant": "v7"},
+                "digest": v7_digest,
+            },
+        ],
+    }
+    result = _discover(
+        tags={VLLM: ["v0.1.18", "v0.1.17"]},
+        objects=[
+            (VLLM, "v0.1.18", INDEX_DIGEST, index),
+            (VLLM, "v0.1.17", v3_digest, _single()),
+        ],
+        configs={
+            (VLLM, v3_digest): {
+                "os": "linux",
+                "architecture": "amd64",
+                "variant": "v3",
+            },
+        },
+        source="vllm-router",
+    )
+
+    assert [
+        (entry["image"], entry["platform"], entry["manifest_digest"])
+        for entry in result["candidates"]
+    ] == [
+        (f"{VLLM}:v0.1.18", "linux/amd64", AMD64),
+        (f"{VLLM}:v0.1.18", "linux/arm64", ARM64),
+    ]
+
+
+@pytest.mark.parametrize(
+    "expected_arch, inspect_output, accepted",
+    [
+        ("arm64", "linux/arm64/v8", True),
+        ("amd64", "linux/amd64/v1", True),
+        ("amd64", "linux/amd64/v3", False),
+        ("arm64", "linux/arm/v7", False),
+    ],
+)
+def test_verify_router_normalizes_default_variants_and_rejects_others(
+    monkeypatch,
+    expected_arch,
+    inspect_output,
+    accepted,
+):
+    module = runpy.run_path(str(DISCOVERY))
+    verify = module["verify_router"]
+    flags = sorted(module["ROUTER_FLAGS"]["vllm-router"])
+    digest = ARM64 if expected_arch == "arm64" else AMD64
+
+    def run(command, **_):
+        if command[-1] == "--version":
+            output = "vllm-router 0.1.18\n"
+        elif command[-1] == "--help":
+            output = "\n".join(flags)
+        elif command[1:3] == ["image", "inspect"]:
+            assert "{{if .Variant}}/{{.Variant}}{{end}}" in command[4]
+            output = f"{inspect_output}\n"
+        else:
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    candidate = _candidate("0.1.18", expected_arch, digest, VLLM)
+
+    if accepted:
+        row = verify("docker", "vllm-router", candidate)
+        assert row["platform"] == f"linux/{expected_arch}"
+    else:
+        with pytest.raises(ValueError, match=inspect_output):
+            verify("docker", "vllm-router", candidate)
+
+
+def test_transient_registry_errors_fail_instead_of_returning_empty():
+    module = runpy.run_path(str(DISCOVERY))
+    motor_tag = "3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12"
+    crane = _registry(
+        tags={MOTOR: [motor_tag]},
+        objects=[],
+        failures={("digest", f"{MOTOR}:{motor_tag}")},
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        module["discover"](crane, source="mindie-motor")
+
+    router_crane = _registry(
+        tags={VLLM: ["v0.1.17", "v0.1.18"]},
+        objects=[(VLLM, "v0.1.17", INDEX_DIGEST, _index(("linux", "amd64", AMD64)))],
+        failures={("digest", f"{VLLM}:v0.1.18")},
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        module["find_verified_routers"](
+            router_crane,
+            [],
+            source="vllm-router",
+            platform="linux/amd64",
+            verify=lambda candidate: {"version": candidate["release"]},
+        )
+
+
+def test_verify_router_distinguishes_pull_and_daemon_errors_from_incompatible_images(
+    monkeypatch,
+):
+    module = runpy.run_path(str(DISCOVERY))
+    verify = module["verify_router"]
+    select = module["find_verified_routers"]
+    candidate = _candidate("0.1.18", "amd64", AMD64, VLLM)
+
+    # Transient docker pull failure propagates out of find_verified_routers.
+    def fail_pull(command, **_):
+        if command[1] == "pull":
+            raise subprocess.CalledProcessError(1, command, stderr="429 Too Many Requests")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fail_pull)
+    crane = _registry(
+        tags={VLLM: ["v0.1.17", "v0.1.18"]},
+        objects=[
+            (VLLM, tag, INDEX_DIGEST, _index(("linux", "amd64", AMD64)))
+            for tag in ("v0.1.17", "v0.1.18")
+        ],
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        select(
+            crane,
+            [],
+            source="vllm-router",
+            platform="linux/amd64",
+            verify=lambda c: verify("docker", "vllm-router", c),
+        )
+
+    # Docker daemon error (exit 125) also propagates as transient.
+    def fail_daemon(command, **_):
+        if command[1:3] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, stdout="linux/amd64\n", stderr="")
+        if command[1] == "run":
+            raise subprocess.CalledProcessError(125, command, stderr="daemon error")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fail_daemon)
+    with pytest.raises(subprocess.CalledProcessError):
+        verify("docker", "vllm-router", candidate)
+
+    # Missing entrypoint in image (exit 127) is an incompatible-image rejection (ValueError).
+    def missing_binary(command, **_):
+        if command[1:3] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, stdout="linux/amd64\n", stderr="")
+        if command[1] == "run":
+            raise subprocess.CalledProcessError(127, command, stderr="not found")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", missing_binary)
+    with pytest.raises(ValueError, match="exit 127"):
+        verify("docker", "vllm-router", candidate)
+
+
+def test_cli_help_regex_matches_equals_syntax_and_rejects_prefix_false_matches(
+    monkeypatch,
+):
+    module = runpy.run_path(str(DISCOVERY))
+    verify = module["verify_router"]
+    candidate = _candidate("0.1.18", "amd64", AMD64, VLLM)
+
+    help_lines = [
+        "  --host=<HOST>",
+        "  -p, --port=<PORT>",
+        "  --prometheus-host=<HOST>",
+        "  --prometheus-port=<PORT>",
+        "  --vllm-pd-disaggregation",
+        "  --kv-connector=<CONN>",
+        "  --decode=<URL>",
+        "  --prefill-policy=<POLICY>",
+        "  --decode-policy=<POLICY>",
+        "  --epd-config=<PATH>",
+        "  --enable-igw",
+        "  --pd-kv-events",
+    ]
+
+    def run(command, **_):
+        if command[-1] == "--version":
+            output = "vllm-router 0.1.18\n"
+        elif command[-1] == "--help":
+            output = "\n".join(help_lines)
+        elif command[1:3] == ["image", "inspect"]:
+            output = "linux/amd64\n"
+        else:
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert verify("docker", "vllm-router", candidate)["service_version"] == "0.1.18"
+
+    # Removing --decode while keeping --decode-policy must fail (no prefix false-match).
+    help_lines.remove("  --decode=<URL>")
+    with pytest.raises(ValueError, match="--decode"):
+        verify("docker", "vllm-router", candidate)
+
+
+def test_merge_catalog_sorts_additions_newest_first_then_platform(tmp_path):
+    merge = runpy.run_path(str(DISCOVERY))["merge_catalog"]
+    target = tmp_path / "runner.py.json"
+    target.write_text("[]", encoding="utf-8")
+
+    rows = [
+        _catalog_row("vllm-router", "0.1.9", "arm64", ARM64),
+        _catalog_row("vllm-router", "0.1.10", "arm64", ARM64),
+        _catalog_row("vllm-router", "0.1.9", "amd64", AMD64),
+        _catalog_row("vllm-router", "0.1.10", "amd64", AMD64),
+        _catalog_row("vllm-router", "0.1.18", "arm64", ARM64),
+        _catalog_row("vllm-router", "0.1.18", "amd64", AMD64),
+    ]
+    assert merge(target, "vllm-router", rows) == 6
+    merged = json.loads(target.read_text(encoding="utf-8"))
+    assert [(r["service_version"], r["platform"]) for r in merged] == [
+        ("0.1.18", "linux/amd64"),
+        ("0.1.18", "linux/arm64"),
+        ("0.1.10", "linux/amd64"),
+        ("0.1.10", "linux/arm64"),
+        ("0.1.9", "linux/amd64"),
+        ("0.1.9", "linux/arm64"),
+    ]
+
+
+def test_validate_args_allows_prerelease_version_only_in_discovery_mode(monkeypatch):
+    module = runpy.run_path(str(DISCOVERY))
+
+    def parse(argv):
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--source", choices=module["SOURCES"])
+        parser.add_argument("--platform", choices=sorted(module["PLATFORMS"]))
+        parser.add_argument("--version")
+        parser.add_argument("--workspace", type=Path, default=module["ROOT"])
+        parser.add_argument("--require-native", action="store_true")
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument("--verify", action="store_true")
+        group.add_argument("--publish-catalog", action="store_true")
+        group.add_argument("--merge-catalog", nargs="+", type=Path)
+        args = parser.parse_args(argv)
+        module["_validate_args"](parser, args)
+        return args
+
+    # Discovery-only allows prereleases (e.g. MindIE-Motor beta, Router rc).
+    assert parse(["--source", "mindie-motor", "--version", "3.3.0b1"]).version == "3.3.0b1"
+    assert parse(["--source", "vllm-router", "--version", "0.1.19rc1"]).version == "0.1.19rc1"
+    assert parse(["--source", "vllm-router", "--version", "0.1.18"]).version == "0.1.18"
+
+    # Invalid version rejected even in discovery-only mode.
+    with pytest.raises(SystemExit):
+        parse(["--source", "vllm-router", "--version", "latest"])
+
+    # Verify / publish-catalog still require a stable release.
+    for flag in ("--verify", "--publish-catalog"):
+        with pytest.raises(SystemExit):
+            parse(
+                [
+                    "--source",
+                    "vllm-router",
+                    "--platform",
+                    "linux/amd64",
+                    flag,
+                    "--version",
+                    "0.1.19rc1",
+                ],
+            )
+        assert (
+            parse(
+                [
+                    "--source",
+                    "vllm-router",
+                    "--platform",
+                    "linux/amd64",
+                    flag,
+                    "--version",
+                    "0.1.18",
+                ],
+            ).version
+            == "0.1.18"
         )

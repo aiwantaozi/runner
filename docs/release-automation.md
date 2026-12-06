@@ -145,6 +145,10 @@ Role Image Discovery polls vLLM Router, SGLang Router and MindIE-Motor independe
 
 Router proposals update `gpustack_runner/runner.py.json` with verified upstream platform images. A platform with no new verified release keeps its existing entries. A Motor proposal updates its observation file for direct verification. Catalog publication remains a separate step after review.
 
+Router verification starts at the newest eligible stable release for the target
+platform and stops at the first verified image. Registry failures for individual
+tags are reported and leave other candidates eligible for verification.
+
 Run **Discover Role Images** from the upstream repository's `main` branch to check for releases between scheduled runs.
 
 New vLLM Router and SGLang Router releases enter the catalog as standalone CPU role images. GPUStack prefers a compatible standalone image when resolving a new deployment. Historical Runner artifacts continue to describe bundled programs.

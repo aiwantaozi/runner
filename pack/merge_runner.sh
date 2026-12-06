@@ -167,8 +167,44 @@ else
 fi
 
 if [[ -z "${INPUT_POST_OPERATION}" ]]; then
-    # Normalize the merged runners by sorting them.
-    MERGED_RUNNERS="$(echo "${MERGED_RUNNERS}" | jq -cr 'sort_by([.backend, (.backend_variant | explode | map(-.)), (.backend_version | explode | map(-.)), .service, (.service_version | split(".") | map(tonumber?) | map(-.))])')"
+    # Sort engine images newest backend and service release first, then by
+    # platform, and keep the independent CPU catalog in its own order. Both
+    # backend_version and service_version use PEP 440 ordering via
+    # packaging.version.Version (matching gpustack_runner.runner.version_sort_key),
+    # with unparseable versions falling back below every parsed version.
+    MERGED_RUNNERS="$(python3 -c '
+import json
+import sys
+from packaging.version import InvalidVersion, Version
+
+
+def version_sort_key(version: str):
+    try:
+        return (1, Version(version))
+    except InvalidVersion:
+        return (
+            0,
+            [(0, int(x)) if x.isdigit() else (1, x) for x in version.split(".")],
+        )
+
+
+rows = json.load(sys.stdin)
+engines = [row for row in rows if row.get("backend") != "cpu"]
+cpu = [row for row in rows if row.get("backend") == "cpu"]
+engines.sort(key=lambda row: row.get("platform") or "")
+engines.sort(
+    key=lambda row: version_sort_key(row.get("service_version") or ""),
+    reverse=True,
+)
+engines.sort(key=lambda row: row.get("service") or "")
+engines.sort(
+    key=lambda row: version_sort_key(row.get("backend_version") or ""),
+    reverse=True,
+)
+engines.sort(key=lambda row: row.get("backend_variant") or "", reverse=True)
+engines.sort(key=lambda row: row.get("backend") or "")
+json.dump(engines + cpu, sys.stdout, separators=(",", ":"))
+' <<<"${MERGED_RUNNERS}")"
 fi
 
 # Review the merged runners.

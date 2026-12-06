@@ -273,7 +273,7 @@ def _run_maintenance(pack, script, **inputs):
     return subprocess.run(  # noqa: S603
         ["bash", str(pack / script)],  # noqa: S607
         env={
-            "PATH": f"{pack.parent / 'bin'}:{os.environ['PATH']}",
+            "PATH": f"{pack.parent / 'bin'}:{Path(sys.executable).parent}:{os.environ['PATH']}",
             "INPUT_WORKSPACE": str(pack),
             "INPUT_TEMPDIR": str(pack.parent),
             "DOCKER_CALL_LOG": str(pack.parent / "docker-called"),
@@ -333,6 +333,56 @@ def test_explicit_catalog_refresh_preserves_existing_rows(tmp_path):
         ["cuda", {"backend": "cuda"}, entries],
     ]
     assert not (tmp_path / "docker-called").exists()
+
+
+def test_catalog_orders_releases_newest_first_and_platforms_stably(tmp_path):
+    def row(version, platform="linux/amd64", *, backend="cuda", backend_version="13.0"):
+        return dict(
+            ENTRY,
+            backend=backend,
+            backend_version=backend_version,
+            original_backend_version=backend_version,
+            service_version=version,
+            platform=platform,
+            docker_image=f"gpustack/runner:{backend}{backend_version}-vllm{version}",
+        )
+
+    role = {
+        "backend": "cpu",
+        "service": "vllm-router",
+        "service_version": "0.1.17",
+        "platform": "linux/amd64",
+        "docker_image": "vllm/vllm-router:v0.1.17",
+    }
+    expected = [
+        row("2.1.rc2"),
+        row("2.1.rc1"),
+        row("0.32.0.post1"),
+        row("0.32.0.post1.dev1"),
+        row("0.32.0"),
+        row("0.32.0", "linux/arm64"),
+        row("0.32.0rc1.post1"),
+        row("0.32.0rc1"),
+        row("0.32.0rc1", "linux/arm64"),
+        row("0.32.0.dev1"),
+        row("0.10.1.1"),
+        row("0.10.1"),
+        row("0.9.0"),
+        row("0.5.5.post3"),
+        row("0.5.5"),
+        row("latest"),
+        row("0.29.0", backend="rocm", backend_version="10.0"),
+        row("0.29.0", backend="rocm", backend_version="7.2"),
+        row("0.29.0", backend="rocm", backend_version="6.4"),
+        row("0.29.0", backend="rocm", backend_version="nightly"),
+    ]
+    shuffled = [role, *reversed(expected)]
+    pack, _ = _maintenance_workspace(tmp_path, shuffled)
+
+    result = _run_maintenance(pack, "merge_runner.sh", INPUT_CATALOG_REFRESH="true")
+
+    assert result.returncode == 0, result.stderr
+    assert _merged(pack) == [*expected, role]
 
 
 @pytest.mark.parametrize(
@@ -569,7 +619,12 @@ def test_each_platform_has_its_own_dependencies_and_untouched_rows_survive(tmp_p
     }
     pack = _workspace(
         tmp_path,
-        [dict(ENTRY, dependencies={"torch": "old"}), other, role],
+        [
+            dict(ENTRY, dependencies={"torch": "old"}),
+            other,
+            role,
+            {**role, "service_version": "3.4.0"},
+        ],
     )
     arm = dict(
         BUILD_JOB,
@@ -588,7 +643,7 @@ def test_each_platform_has_its_own_dependencies_and_untouched_rows_survive(tmp_p
     assert result.returncode == 0, result.stderr
     merged = _merged(pack)
     assert other in merged
-    assert role in merged
+    assert merged[-2:] == [role, {**role, "service_version": "3.4.0"}]
     changed = {
         row["platform"]: row["dependencies"]
         for row in merged

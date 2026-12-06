@@ -12,15 +12,6 @@ from dataclasses_json import dataclass_json
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
-_ROLE_IMAGE_SERVICES = frozenset(
-    {
-        "mindie-motor",
-        "sgl-router",
-        "sglang-model-gateway",
-        "vllm-router",
-    },
-)
-
 _RE_DOCKER_IMAGE = re.compile(
     r"(?:(?P<prefix>[\w\\.\-]+(?:/[\w\\.\-]+)*)/)?runner:(?P<backend>(Host|cann|corex|cuda|dtk|hggc|maca|musa|rocm))(?P<backend_version>[XY\d\\.]+)(?:-(?P<backend_variant>\w+))?-(?P<service>(vllm|voxbox|mindie|sglang))(?P<service_version>[\w\\.]+)(?:-(?P<suffix>\w+))?",
 )
@@ -248,6 +239,11 @@ class Runner:
         metadata={"dataclasses_json": {"exclude": lambda v: v is None}},
     )
     """Launch metadata for programs observed in the platform image."""
+    role_image: dict[str, Any] | None = field(
+        default=None,
+        metadata={"dataclasses_json": {"exclude": lambda v: v is None}},
+    )
+    """Role-image metadata for standalone multi-program CPU images."""
 
 
 Runners = list[Runner]
@@ -385,39 +381,19 @@ def convert_runners_to_dict(runners: Runners) -> list[dict]:
     return [asdict(r, dict_factory=_remove_none_from_dict) for r in runners]
 
 
-@lru_cache
-def list_runners(**kwargs) -> Runners | list[dict]:
+def _is_role_image(item: dict[str, Any]) -> bool:
     """
-    Returns runner list that match the specified criteria.
-
-    Args:
-        kwargs (dict[str, Any]):
-            The criteria to filter runners, possible keys are:
-
-            - `data_path`: The path to the JSON data file. If not provided, uses the default data file.
-            - `todict`: If True, returns a list of dictionaries instead of Runner objects.
-            - `with_deprecated`: Whether to include deprecated runners, default is True.
-            - `dependencies`: A tuple of `(dependency name, PEP 440 specifier)` pairs,
-              e.g. `(("lmcache", ">=0.4.6"),)`, ANDed. Must be a tuple, not a list: it is
-              hashed by `@lru_cache`. Names are the keys of a runner's `dependencies` map;
-              an unknown one matches nothing rather than raising. An empty specifier asks
-              only whether the package is installed. See the Dependency metadata guide,
-              `docs/dependency-metadata.md`. Default is None.
-            - `with_unknown_dependencies`: Whether to keep runners that were never
-              dependency-probed, default is True. A no-op without `dependencies`.
-            - `backend`: The backend name, default is None.
-            - `backend_version`: The backend version, default is None.
-            - `backend_version_prefix`: The prefix of the backend version, default is None.
-            - `backend_variant`: The backend variant, default is None.
-            - `service`: The service name, default is None.
-            - `service_version`: The service version, default is None.
-            - `service_version_prefix`: The prefix of the service version, default is None.
-            - `platform`: The platform, default is None.
-
-    Returns:
-         A list of matching runner.
-
+    Reports whether a raw catalog row represents a standalone role image rather
+    than an accelerator inference runner.
     """
+    return item.get("role_image") is not None or item.get("backend") == "cpu"
+
+
+def _list_catalog_entries(
+    *,
+    role_images: bool,
+    **kwargs,
+) -> Runners | list[dict]:
     data_path = resources.files(__package__).joinpath(f"{Path(__file__).name}.json")
     if "data_path" in kwargs:
         _data_path: str | Path | None = kwargs.pop("data_path")
@@ -428,10 +404,9 @@ def list_runners(**kwargs) -> Runners | list[dict]:
         runners = [
             Runner.from_dict(item)
             for item in json_list
-            if not (
-                item.get("backend") == "cpu"
-                and item.get("service") in _ROLE_IMAGE_SERVICES
-            )
+            # `cpu` rows are standalone role images (Routers, Motor), including
+            # services this version does not know; they are not inference runners.
+            if _is_role_image(item) is role_images
         ]
 
     todict = kwargs.pop("todict", False)
@@ -500,6 +475,57 @@ def list_runners(**kwargs) -> Runners | list[dict]:
     return convert_runners_to_dict(results) if todict else results
 
 
+@lru_cache
+def list_runners(**kwargs) -> Runners | list[dict]:
+    """
+    Returns runner list that match the specified criteria.
+
+    Args:
+        kwargs (dict[str, Any]):
+            The criteria to filter runners, possible keys are:
+
+            - `data_path`: The path to the JSON data file. If not provided, uses the default data file.
+            - `todict`: If True, returns a list of dictionaries instead of Runner objects.
+            - `with_deprecated`: Whether to include deprecated runners, default is True.
+            - `dependencies`: A tuple of `(dependency name, PEP 440 specifier)` pairs,
+              e.g. `(("lmcache", ">=0.4.6"),)`, ANDed. Must be a tuple, not a list: it is
+              hashed by `@lru_cache`. Names are the keys of a runner's `dependencies` map;
+              an unknown one matches nothing rather than raising. An empty specifier asks
+              only whether the package is installed. See the Dependency metadata guide,
+              `docs/dependency-metadata.md`. Default is None.
+            - `with_unknown_dependencies`: Whether to keep runners that were never
+              dependency-probed, default is True. A no-op without `dependencies`.
+            - `backend`: The backend name, default is None.
+            - `backend_version`: The backend version, default is None.
+            - `backend_version_prefix`: The prefix of the backend version, default is None.
+            - `backend_variant`: The backend variant, default is None.
+            - `service`: The service name, default is None.
+            - `service_version`: The service version, default is None.
+            - `service_version_prefix`: The prefix of the service version, default is None.
+            - `platform`: The platform, default is None.
+
+    Returns:
+         A list of matching runner.
+
+    """
+    return _list_catalog_entries(role_images=False, **kwargs)
+
+
+@lru_cache
+def list_role_images(**kwargs) -> Runners | list[dict]:
+    """
+    Returns standalone role images (such as CPU Routers and MindIE-Motor) that
+    match the specified criteria.
+
+    Accepts the same filtering criteria as :func:`list_runners`.
+
+    Returns:
+         A list of matching role-image entries.
+
+    """
+    return _list_catalog_entries(role_images=True, **kwargs)
+
+
 @dataclass_json
 @dataclass
 class ServicePlatformedRunner:
@@ -518,6 +544,27 @@ class ServicePlatformedRunner:
     )
     """
     The measured package versions for this platform's image, or None if unknown.
+    """
+    image_manifest_digest: str | None = field(
+        default=None,
+        metadata={"dataclasses_json": {"exclude": lambda v: v is None}},
+    )
+    """
+    The verified manifest digest for this platform, or None if unknown.
+    """
+    image_index_digest: str | None = field(
+        default=None,
+        metadata={"dataclasses_json": {"exclude": lambda v: v is None}},
+    )
+    """
+    The verified image index digest for the published tag, or None if unknown.
+    """
+    bundles: list[dict[str, Any]] | None = field(
+        default=None,
+        metadata={"dataclasses_json": {"exclude": lambda v: v is None}},
+    )
+    """
+    Launch metadata for programs observed in the platform image, or None if unknown.
     """
 
 
@@ -809,6 +856,9 @@ def build_backend_runners(
             platform=runner.platform,
             docker_image=runner.docker_image,
             dependencies=runner.dependencies,
+            image_manifest_digest=runner.image_manifest_digest,
+            image_index_digest=runner.image_index_digest,
+            bundles=runner.bundles,
         )
         service_version_entry.platforms.append(platformed_runner)
 
@@ -988,6 +1038,9 @@ def build_service_runners(
             platform=runner.platform,
             docker_image=runner.docker_image,
             dependencies=runner.dependencies,
+            image_manifest_digest=runner.image_manifest_digest,
+            image_index_digest=runner.image_index_digest,
+            bundles=runner.bundles,
         )
         variant_entry.platforms.append(platformed_runner)
 

@@ -161,10 +161,8 @@ EOT
             PLATFORM_TAG_X="${TAG_X}-${OS}-${ARCH}"
             PLATFORM_TAG_XY="${TAG_XY}-${OS}-${ARCH}"
             PLATFORM_TAG_CACHE="${PLATFORM_TAG}"
-            if [[ -z "${INPUT_POST_OPERATION}" ]]; then
-                # Keep development uploads separate from already published images.
-                PLATFORM_TAG="${PLATFORM_TAG}${TAG_SUFFIX}"
-            fi
+            # Keep development uploads separate from already published images.
+            PLATFORM_TAG="${PLATFORM_TAG}${TAG_SUFFIX}"
             RUNNER="ubuntu-24.04"
             if [[ "${PLATFORM}" == "linux/arm64" ]]; then
                 RUNNER="ubuntu-24.04-arm"

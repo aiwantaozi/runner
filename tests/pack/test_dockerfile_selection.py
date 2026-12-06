@@ -232,7 +232,11 @@ def test_matrix_rejects_a_supported_pair_without_service_recipe(
     assert not output
 
 
-def test_explicit_historical_operation_uses_its_matrix_and_defaults(tmp_path):
+@pytest.mark.parametrize("for_release", [True, False])
+def test_explicit_historical_operation_uses_its_matrix_and_defaults(
+    tmp_path,
+    for_release,
+):
     pack = tmp_path / "pack"
     operation = pack / ".post_operation" / "repair"
     _matrix(pack, [{"backend": "corex", "services": ["vllm"]}])
@@ -244,16 +248,22 @@ def test_explicit_historical_operation_uses_its_matrix_and_defaults(tmp_path):
         "ARG CUDA_VERSION=12.6.3\nARG VLLM_VERSION=0.10.0\n",
     )
 
-    result, output = _expand(pack, tmp_path, operation="repair")
+    result, output = _expand(
+        pack,
+        tmp_path,
+        operation="repair",
+        for_release=for_release,
+    )
 
     assert result.returncode == 0, result.stdout + result.stderr
     jobs = output["build_jobs"]
     assert len(jobs) == 2
-    assert {job["tag"] for job in jobs} == {"cuda12.6-vllm0.10.0"}
+    suffix = "" if for_release else "-dev"
+    assert {job["tag"] for job in jobs} == {f"cuda12.6-vllm0.10.0{suffix}"}
     assert output["manifest_jobs"] == {
-        "cuda12.6-vllm0.10.0": [
-            "cuda12.6-vllm0.10.0-linux-amd64",
-            "cuda12.6-vllm0.10.0-linux-arm64",
+        f"cuda12.6-vllm0.10.0{suffix}": [
+            f"cuda12.6-vllm0.10.0-linux-amd64{suffix}",
+            f"cuda12.6-vllm0.10.0-linux-arm64{suffix}",
         ],
     }
 

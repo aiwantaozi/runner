@@ -54,9 +54,10 @@ CUDA/VoxBox and CANN/MindIE have explicit rules for their existing published run
 4. Each surviving rule becomes one job per requested platform.
 
 The tag uses the backend major and minor version, an optional backend variant, and the full
-service version. Normal development builds append `-dev` to both the manifest tag and the
+service version. Development builds append `-dev` to both the manifest tag and the
 platform tag, such as `cuda13.0-vllm0.34.0-linux-amd64-dev`. Release builds use the unsuffixed
-tags. Explicit post operations retain their historical platform tags.
+tags. Post operations use the same distinction so a development repair cannot
+replace a published platform image.
 
 `make package` consumes the expanded jobs directly. Each job builds with
 `--platform {platform}` and tags `{namespace}/{repository}:{platform_tag}`, with a buildx

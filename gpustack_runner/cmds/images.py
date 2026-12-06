@@ -21,7 +21,9 @@ from gpustack_runner import (
     BackendRunners,
     envs,
     list_backend_runners,
+    list_role_images,
     merge_image,
+    parse_image,
     replace_image_with,
     split_image,
 )
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
 _AVAILABLE_BACKENDS = [
     "cann",
     "corex",
+    "cpu",
     "cuda",
     "dtk",
     "hggc",
@@ -45,8 +48,11 @@ _AVAILABLE_BACKENDS = [
 _AVAILABLE_SERVICES = [
     "voxbox",
     "vllm",
+    "vllm-router",
     "mindie",
+    "mindie-motor",
     "sglang",
+    "sgl-router",
 ]
 _AVAILABLE_PLATFORMS = [
     "linux/amd64",
@@ -422,13 +428,6 @@ class SaveImagesSubCommand(SubCommand):
             print("No matching images found.")
             return
 
-        if self.source_namespace:
-            # The original name of image doesn't include registry,
-            # but has namespace and repository, like: "namespace/repository:tag".
-            for img in images:
-                _, suffix = img.name.split("/", maxsplit=1)
-                img.name = f"{self.source_namespace}/{suffix}"
-
         print("\033[2J\033[H", end="")
 
         saving_tasks: list[tuple[str, str, Path, Path]] = []
@@ -438,7 +437,11 @@ class SaveImagesSubCommand(SubCommand):
         print(f"Saving Images ({len(images)}):")
         for task_idx, img in enumerate(images):
             task_name = f"task-{task_idx:0>2d}"
-            src_img = f"{self.source}/{img.name}"
+            src_img = _resolve_source_image(
+                img.name,
+                source=self.source,
+                source_namespace=self.source_namespace,
+            )
             img_name, img_tag = split_image(src_img, fill_blank_tag=True)
             dst_file = self.output / img_name / f"{img_tag}.tar"
             dst_file_relative = dst_file.relative_to(self.output)
@@ -791,25 +794,22 @@ class CopyImagesSubCommand(SubCommand):
             print("No matching images found.")
             return
 
-        if self.source_namespace:
-            # The original name of image doesn't include registry,
-            # but has namespace and repository, like: "namespace/repository:tag".
-            for img in images:
-                _, suffix = img.name.split("/", maxsplit=1)
-                img.name = f"{self.source_namespace}/{suffix}"
-
         print("\033[2J\033[H", end="")
 
         copying_tasks: list[tuple[str, str, str]] = []
         print(f"Copying Images ({len(images)}):")
         for task_idx, img in enumerate(images):
             task_name = f"task-{task_idx:0>2d}"
-            src_img = f"{self.source}/{img.name}"
-            dst_img_name = img.name
-            if self.destination_namespace:
-                _, suffix = img.name.split("/", maxsplit=1)
-                dst_img_name = f"{self.destination_namespace}/{suffix}"
-            dst_img = f"{self.destination}/{dst_img_name}"
+            src_img = _resolve_source_image(
+                img.name,
+                source=self.source,
+                source_namespace=self.source_namespace,
+            )
+            dst_img = replace_image_with(
+                src_img,
+                registry=self.destination,
+                namespace=self.destination_namespace,
+            )
             copying_tasks.append(
                 (task_name, src_img, dst_img),
             )
@@ -1388,12 +1388,39 @@ def append_images(*images: PlatformedImage | str):
             _EXTRA_IMAGES.append(img)
 
 
+def _resolve_source_image(
+    image: str,
+    source: str | None,
+    source_namespace: str | None,
+) -> str:
+    """
+    Resolve a source image reference while preserving explicit non-default
+    registries (such as SWR for MindIE-Motor) unless the caller overrides
+    ``--source`` away from ``docker.io``.
+    """
+    parsed = parse_image(image)
+    image_reg = parsed[0] if parsed else None
+    registry = (
+        source
+        if (image_reg is None or (source and source != "docker.io"))
+        else image_reg
+    )
+    return replace_image_with(
+        image,
+        registry=registry,
+        namespace=source_namespace,
+    )
+
+
 def list_images(**kwargs) -> list[PlatformedImage]:
     """
     Lists available images based on the provided filters.
 
     Args:
         **kwargs: Filtering criteria for listing images.
+            Includes ``include_role_images`` (default True) to include
+            standalone CPU Routers and MindIE-Motor role images alongside
+            inference runners.
 
     Returns:
         A list of platformed images.
@@ -1402,6 +1429,7 @@ def list_images(**kwargs) -> list[PlatformedImage]:
     platform = kwargs.pop("platform", None)
     repository = kwargs.pop("repository", None)
     no_repository = kwargs.pop("no_repository", [])
+    include_role_images = kwargs.pop("include_role_images", True)
     if repository:
         no_repository = []
 
@@ -1432,6 +1460,29 @@ def list_images(**kwargs) -> list[PlatformedImage]:
                                 index = image_names_index[name]
                                 if plat not in images[index].platforms:
                                     images[index].platforms.append(plat)
+
+    if include_role_images:
+        for role_runner in list_role_images(**kwargs) or []:
+            name, plat, depr = (
+                role_runner.docker_image,
+                role_runner.platform,
+                role_runner.deprecated,
+            )
+            if not name:
+                continue
+            if name not in image_names_index:
+                image_names_index[name] = len(images)
+                images.append(
+                    PlatformedImage(
+                        name=name,
+                        platforms=[plat],
+                        deprecated=depr,
+                    ),
+                )
+            else:
+                index = image_names_index[name]
+                if plat not in images[index].platforms:
+                    images[index].platforms.append(plat)
 
     if _EXTRA_IMAGES:
         for img in _EXTRA_IMAGES:

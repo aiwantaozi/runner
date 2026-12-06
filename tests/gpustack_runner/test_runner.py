@@ -7,6 +7,7 @@ from fixtures import load
 from gpustack_runner import (
     DockerImage,
     list_backend_runners,
+    list_role_images,
     list_runners,
     list_service_runners,
 )
@@ -632,7 +633,13 @@ def test_role_images_are_not_inference_runners(tmp_path):
         "role_image": {"programs": [{"name": "vLLM Router", "version": "0.1.17"}]},
     }
     catalog = tmp_path / "runner.py.json"
-    catalog.write_text(json.dumps([engine, role]), encoding="utf-8")
+    compact = {key: value for key, value in role.items() if key != "role_image"}
+    standalone = {**role, "service": "future-router"}
+    future_compact = {**compact, "service": "future-router"}
+    catalog.write_text(
+        json.dumps([engine, role, compact, standalone, future_compact]),
+        encoding="utf-8",
+    )
 
     assert list_runners(data_path=catalog, todict=True) == [engine]
     assert [runner.service for runner in list_service_runners(data_path=catalog)] == [
@@ -800,3 +807,154 @@ def test_build_runners_preserves_platform_dependencies(builder, dependencies):
         assert "dependencies" not in actual
     else:
         assert actual["dependencies"] == dependencies
+
+
+def test_platformed_runner_defaults_optional_metadata_to_none():
+    runner = ServicePlatformedRunner(platform="linux/arm64", docker_image="image")
+    assert runner.image_manifest_digest is None
+    assert runner.image_index_digest is None
+    assert runner.bundles is None
+    serialized = runner.to_dict()
+    assert "image_manifest_digest" not in serialized
+    assert "image_index_digest" not in serialized
+    assert "bundles" not in serialized
+
+
+@pytest.mark.parametrize("builder", [build_backend_runners, build_service_runners])
+@pytest.mark.parametrize(
+    "bundles",
+    [
+        None,
+        [],
+        [
+            {
+                "name": "vllm-router",
+                "version": "0.1.18",
+                "entrypoint": "/usr/local/bin/vllm-router",
+            },
+        ],
+    ],
+)
+def test_build_runners_propagates_digests_and_bundles(builder, bundles):
+    manifest_digest = "sha256:" + "1" * 64
+    index_digest = "sha256:" + "2" * 64
+    runners = [
+        Runner(
+            backend="cuda",
+            backend_version="13.0",
+            original_backend_version="13.0.2",
+            backend_variant="",
+            service="vllm",
+            service_version="0.29.0",
+            platform="linux/arm64",
+            docker_image="gpustack/runner:cuda13.0-vllm0.29.0",
+            image_manifest_digest=manifest_digest,
+            image_index_digest=index_digest,
+            bundles=bundles,
+        ),
+        Runner(
+            backend="cuda",
+            backend_version="13.0",
+            original_backend_version="13.0.2",
+            backend_variant="",
+            service="vllm",
+            service_version="0.29.0",
+            platform="linux/amd64",
+            docker_image="gpustack/runner:cuda13.0-vllm0.29.0",
+        ),
+    ]
+
+    grouped = builder(runners)
+    if builder is build_backend_runners:
+        platform_objs = (
+            grouped[0].versions[0].variants[0].services[0].versions[0].platforms
+        )
+    else:
+        platform_objs = (
+            grouped[0].versions[0].backends[0].versions[0].variants[0].platforms
+        )
+    by_platform = {row.platform: row for row in platform_objs}
+    assert by_platform["linux/arm64"].image_manifest_digest == manifest_digest
+    assert by_platform["linux/arm64"].image_index_digest == index_digest
+    assert by_platform["linux/arm64"].bundles == bundles
+    assert by_platform["linux/amd64"].image_manifest_digest is None
+    assert by_platform["linux/amd64"].image_index_digest is None
+    assert by_platform["linux/amd64"].bundles is None
+
+    serialized = builder(runners, todict=True)
+    if builder is build_backend_runners:
+        rows = serialized[0]["versions"][0]["variants"][0]["services"][0]["versions"][
+            0
+        ]["platforms"]
+    else:
+        rows = serialized[0]["versions"][0]["backends"][0]["versions"][0]["variants"][
+            0
+        ]["platforms"]
+    arm = next(row for row in rows if row["platform"] == "linux/arm64")
+    amd = next(row for row in rows if row["platform"] == "linux/amd64")
+    assert arm["image_manifest_digest"] == manifest_digest
+    assert arm["image_index_digest"] == index_digest
+    if bundles is None:
+        assert "bundles" not in arm
+    else:
+        assert arm["bundles"] == bundles
+    assert "image_manifest_digest" not in amd
+    assert "image_index_digest" not in amd
+    assert "bundles" not in amd
+
+
+def test_list_role_images_returns_standalone_cpu_roles(tmp_path):
+    # Bundled catalog includes Routers and MindIE-Motor, and excludes accelerator runners.
+    bundled = list_role_images()
+    assert bundled
+    assert all(r.backend == "cpu" or r.role_image is not None for r in bundled)
+    services = {r.service for r in bundled}
+    assert {"vllm-router", "sgl-router", "mindie-motor"}.issubset(services)
+    motor = next(r for r in bundled if r.service == "mindie-motor")
+    assert motor.role_image is not None
+    assert motor.image_manifest_digest is not None
+
+    # Synthetic catalog verifies filtering and partitioning against list_runners.
+    engine = list_runners(backend="cuda", service="vllm", todict=True)[0]
+    router = {
+        "backend": "cpu",
+        "backend_version": "",
+        "original_backend_version": "",
+        "backend_variant": "",
+        "service": "vllm-router",
+        "service_version": "0.1.17",
+        "platform": "linux/amd64",
+        "docker_image": "vllm/vllm-router:v0.1.17",
+        "deprecated": False,
+        "image_manifest_digest": "sha256:" + "a" * 64,
+    }
+    deprecated_router = {
+        **router,
+        "service_version": "0.1.16",
+        "docker_image": "vllm/vllm-router:v0.1.16",
+        "deprecated": True,
+    }
+    catalog = tmp_path / "runner.py.json"
+    catalog.write_text(
+        json.dumps([engine, router, deprecated_router]),
+        encoding="utf-8",
+    )
+
+    assert list_role_images(data_path=catalog, todict=True) == [
+        router,
+        deprecated_router,
+    ]
+    assert list_role_images(
+        data_path=catalog,
+        with_deprecated=False,
+        todict=True,
+    ) == [router]
+    assert list_role_images(
+        data_path=catalog,
+        service="vllm-router",
+        service_version="0.1.17",
+        todict=True,
+    ) == [router]
+    assert list_role_images(data_path=catalog, backend="cuda") == []
+    with pytest.raises(ValueError, match="Invalid keys in kwargs"):
+        list_role_images(unknown_key="whatever")
